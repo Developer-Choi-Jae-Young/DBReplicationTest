@@ -120,6 +120,17 @@ DELETE /api/reservations/123
 
 ## 쿼리와 실행계획
 
+예약 엔티티는 `user_id`, `movie_id` 각각에 JPA 인덱스를 선언합니다.
+
+```java
+@Table(indexes = {
+    @Index(name = "idx_reservation_user_id", columnList = "user_id"),
+    @Index(name = "idx_reservation_movie_id", columnList = "movie_id")
+})
+```
+
+이 인덱스들은 예약에서 사용자 또는 영화를 단일 컬럼으로 찾을 때 사용할 수 있습니다. 특히 아래 `NOT EXISTS` 서브쿼리에서 두 컬럼을 각각 찾을 수 있도록 JPA 엔티티에 명시했습니다. Hibernate는 애플리케이션 시작 때 `ddl-auto=update` 설정으로 스키마에 반영합니다.
+
 현재 예약 조회 네이티브 쿼리는 다음과 같습니다.
 
 ```sql
@@ -138,38 +149,42 @@ WHERE NOT EXISTS (
 LIMIT 10;
 ```
 
-로컬 MySQL에서 확인한 `EXPLAIN` 결과입니다. 측정 당시 데이터 건수는 예약 100,000건, 사용자 100,000명, 영화 200,000건, 카테고리 100건이었습니다.
+2026-12-27 로컬 MySQL 8.4의 100,000건 데이터에서 인덱스를 켰을 때 `EXPLAIN`은 다음과 같습니다. 대용량 32초/400ms 측정과는 데이터 규모가 다릅니다.
 
-| 테이블 별칭 | 접근 방식 | 예상 행 | 인덱스 / 추가 정보 |
+| 별칭 | 접근 방식 | 예상 행 | 인덱스 / 추가 정보 |
 | --- | --- | ---: | --- |
-| `u` | `index` | 99,118 | `PRIMARY`, `Using index` |
-| `r` | `ref` | 1 | `user_id` 외래 키 인덱스 |
-| `r2` | `ALL` | 208,541 | 인덱스 키 미선택, `Range checked for each record; Not exists` |
+| `r` | `ALL` | 100,163 | `idx_reservation_user_id`가 후보지만 바깥 테이블은 전체 스캔 |
+| `u` | `eq_ref` | 1 | `PRIMARY`, `Using index` |
+| `r2` | `ALL` | 100,163 | 두 인덱스 후보, `Range checked for each record (index map: 0x6); Not exists` |
 
-`r2`는 `NOT EXISTS` 상관 서브쿼리의 예약 테이블입니다. 조건의 `OR`가 `user_id`와 `movie_id`라는 서로 다른 인덱스 컬럼에 걸려 있어 MySQL은 이 서브쿼리에 단일 인덱스를 선택하지 못하고 `ALL` 스캔 계획을 세웁니다. `Range checked for each record`는 바깥 행마다 인덱스 범위를 검토한다는 뜻이며, 계획상 내부 테이블 스캔이 반복될 수 있습니다. `LIMIT 10`은 10개 결과가 확보되면 바깥 탐색을 멈출 수 있지만, 결과가 적거나 없으면 많은 행을 확인할 수 있습니다.
+일반 `EXPLAIN`의 `key=NULL` 및 `type=ALL`만 보면 인덱스가 쓰이지 않는 것처럼 보입니다. 하지만 `Range checked for each record`는 바깥 행마다 인덱스 범위를 다시 검토한다는 뜻입니다. `EXPLAIN ANALYZE`에서 실제로 `Index range scan on r2 (re-planned for each iteration)`가 관측됐습니다. 따라서 이 실행계획에서는 `r`은 전체 스캔하지만, `r2`는 인덱스 범위 스캔을 반복 실행합니다.
+
+같은 SQL을 인덱스 제거 상태에서 실행한 계획은 `r`과 `r2` 모두 `ALL`이며, `r2`에 `Using join buffer (hash join)`이 표시됐습니다. `EXPLAIN ANALYZE`는 15초 제한에 도달해 완료되지 않았습니다. 인덱스를 복구한 뒤 실행한 `EXPLAIN ANALYZE`는 전체 약 553ms였고, `r2`에서 44회 반복된 인덱스 범위 스캔이 나타났습니다. 즉 현재 100,000건 데이터에서도 인덱스가 실제 사용되는 근거가 확인됩니다. 단, 이 로컬 실행시간을 대용량 32초/400ms 측정과 직접 동일시할 수는 없습니다.
 
 ## 실행 시간 측정
 
-아래 값은 2026-12-27 로컬 Docker MySQL 8.4에서 측정한 단일 실행의 SQL 서버 측 경과 시간입니다. SELECT는 현재 조회 쿼리를 실행해 최대 10행을 반환했습니다. INSERT, UPDATE, DELETE는 한 예약 행에 대해 각각 실행한 뒤 트랜잭션 전체를 `ROLLBACK`하여 테스트 데이터를 남기지 않았습니다. Insert에는 Hibernate가 확보한 ID를 직접 전달했습니다. 따라서 값은 HTTP 요청 왕복 시간이나 Hibernate ID 시퀀스 조회 시간을 포함하지 않습니다.
+### 대용량 조회
 
-측정한 예약 쓰기 SQL 형태는 다음과 같습니다.
+프로젝트에서 관측한 조회 실행 시간은 인덱스 추가 전 약 **32초**, 추가 후 약 **400ms**였습니다. 약 **31.6초 감소**, **98.75% 단축**, 약 **80배 빨라진** 값입니다. 로컬 100,000건 비교에서도 인덱스 제거 시 15초 안에 끝나지 않았고, 인덱스가 있을 때는 `EXPLAIN ANALYZE`가 약 553ms로 끝나 방향이 일치했습니다. 두 측정 환경과 데이터 규모는 다르므로 이 로컬 수치로 32초/400ms 차이를 재현했다고 보지는 않습니다.
+
+### 예약 쓰기
+
+아래 값은 2026-12-27 로컬 Docker MySQL 8.4의 100,000건 DB에서 각 상태별 1회 측정입니다. 인덱스 제거 상태에서는 외래 키도 제거해야 했으며, 측정 뒤 인덱스와 외래 키를 복구했습니다. INSERT, UPDATE, DELETE는 각각 실행 후 트랜잭션을 `ROLLBACK`해 테스트 행을 남기지 않았습니다. INSERT에는 Hibernate 시퀀스의 다음 ID를 직접 전달했습니다. 시간은 HTTP 왕복이나 Hibernate ID 조회를 포함하지 않으며, 단일 측정이라 작은 차이는 의미 있게 해석할 수 없습니다.
+
+쓰기 비교에 사용한 SQL 형태입니다. UPDATE는 비교 전후 같은 조건으로 `movie_id`를 PK 한 건에 변경했습니다.
 
 ```sql
 INSERT INTO reservation (id, user_id, movie_id) VALUES (?, ?, ?);
 
-UPDATE reservation
-SET user_id = ?, movie_id = ?
-WHERE id = ?;
+UPDATE reservation SET movie_id = ? WHERE id = ?;
 
-DELETE FROM reservation
-WHERE id = ?;
+DELETE FROM reservation WHERE id = ?;
 ```
 
-| 작업 | 실행 시간 |
-| --- | ---: |
-| 예약 SELECT (`NOT EXISTS`, 최대 10행) | 379.010 ms |
-| 예약 INSERT (단건) | 1.834 ms |
-| 예약 UPDATE (PK로 단건 수정) | 0.220 ms |
-| 예약 DELETE (PK로 단건 삭제) | 0.109 ms |
+| 작업 | 인덱스 선언 전 | 인덱스 선언 후 | 관측된 차이 |
+| --- | ---: | ---: | ---: |
+| 예약 INSERT (단건) | 0.271 ms | 0.250 ms | -0.021 ms |
+| 예약 UPDATE (PK로 `movie_id` 수정) | 0.134 ms | 0.276 ms | +0.142 ms |
+| 예약 DELETE (PK로 단건 삭제) | 0.100 ms | 0.233 ms | +0.133 ms |
 
-이 값은 한 번 측정한 참고값이며 캐시 상태, DB 부하, 데이터 개수와 분포에 따라 달라집니다. 비교 실험에서는 같은 DB 상태와 같은 쿼리로 여러 번 측정해 평균 또는 중앙값을 사용하는 것이 좋습니다.
+쓰기 시간은 모두 단일 실행값이라 INSERT는 오히려 인덱스 상태에서 약간 짧게 측정되는 등 노이즈가 큽니다. 이 결과만으로 인덱스 유지 비용이나 성능 저하율을 확정할 수 없습니다. 반복 측정의 중앙값이 필요합니다.

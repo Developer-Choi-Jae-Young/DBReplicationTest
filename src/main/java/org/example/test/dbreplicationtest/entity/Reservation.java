@@ -3,6 +3,10 @@ package org.example.test.dbreplicationtest.entity;
 import jakarta.persistence.*;
 
 @Entity
+@Table(indexes = {
+        @Index(name = "idx_reservation_user_id", columnList = "user_id"),
+        @Index(name = "idx_reservation_movie_id", columnList = "movie_id")
+})
 public class Reservation {
     @Id
     @GeneratedValue(strategy = GenerationType.AUTO)
