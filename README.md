@@ -138,19 +138,19 @@ WHERE NOT EXISTS (
 LIMIT 10;
 ```
 
-로컬 MySQL에서 확인한 `EXPLAIN` 결과입니다. 측정 당시 데이터 건수는 예약 100,000건, 사용자 100,000명, 영화 200,000건, 카테고리 100건이었습니다.
+아래는 로컬 MySQL 8.4에서 예약 테이블의 `user_id`, `movie_id` 보조 인덱스를 실제로 제거한 뒤 확인한 `EXPLAIN` 결과입니다. 측정 당시 예약은 100,000건이었습니다. MySQL은 외래 키를 유지하는 데 필요한 자식 컬럼 인덱스를 요구하므로, 이 실험에서는 두 외래 키 제약도 함께 제거했습니다. 애플리케이션 코드에 `@Index`가 없는 것과 DB에 물리 인덱스가 없는 것은 같은 뜻이 아닙니다.
 
 | 테이블 별칭 | 접근 방식 | 예상 행 | 인덱스 / 추가 정보 |
 | --- | --- | ---: | --- |
-| `u` | `index` | 99,118 | `PRIMARY`, `Using index` |
-| `r` | `ref` | 1 | `user_id` 외래 키 인덱스 |
-| `r2` | `ALL` | 208,541 | 인덱스 키 미선택, `Range checked for each record; Not exists` |
+| `r` | `ALL` | 100,163 | `possible_keys`, `key` 없음, `Using where` |
+| `u` | `eq_ref` | 1 | `PRIMARY`, `Using index` |
+| `r2` | `ALL` | 100,163 | `possible_keys`, `key` 없음, `Using where; Not exists; Using join buffer (hash join)` |
 
-`r2`는 `NOT EXISTS` 상관 서브쿼리의 예약 테이블입니다. 조건의 `OR`가 `user_id`와 `movie_id`라는 서로 다른 인덱스 컬럼에 걸려 있어 MySQL은 이 서브쿼리에 단일 인덱스를 선택하지 못하고 `ALL` 스캔 계획을 세웁니다. `Range checked for each record`는 바깥 행마다 인덱스 범위를 검토한다는 뜻이며, 계획상 내부 테이블 스캔이 반복될 수 있습니다. `LIMIT 10`은 10개 결과가 확보되면 바깥 탐색을 멈출 수 있지만, 결과가 적거나 없으면 많은 행을 확인할 수 있습니다.
+이 인덱스 제거 실행계획에는 `Range checked for each record`가 없습니다. `r2`는 전체 스캔 후 해시 조인 버퍼를 사용하는 계획입니다. 실제 `EXPLAIN ANALYZE`는 15초 제한에 도달해 완료되지 않았습니다. `LIMIT 10`이 있어도 anti-join 조건을 만족하는 결과를 찾기 위해 많은 행을 확인할 수 있습니다. 인덱스가 있는 별도 실행에서는 `Range checked for each record` 및 `r2`의 인덱스 범위 스캔이 확인됐으므로, 그 계획을 인덱스 없는 상태의 설명으로 혼용하면 안 됩니다.
 
 ## 실행 시간 측정
 
-아래 값은 2026-12-27 로컬 Docker MySQL 8.4에서 측정한 단일 실행의 SQL 서버 측 경과 시간입니다. SELECT는 현재 조회 쿼리를 실행해 최대 10행을 반환했습니다. INSERT, UPDATE, DELETE는 한 예약 행에 대해 각각 실행한 뒤 트랜잭션 전체를 `ROLLBACK`하여 테스트 데이터를 남기지 않았습니다. Insert에는 Hibernate가 확보한 ID를 직접 전달했습니다. 따라서 값은 HTTP 요청 왕복 시간이나 Hibernate ID 시퀀스 조회 시간을 포함하지 않습니다.
+아래 INSERT, UPDATE, DELETE 값은 2026-12-27 로컬 Docker MySQL 8.4에서 기록한 단일 실행 참고값입니다. 각 쓰기는 한 예약 행에 실행한 뒤 트랜잭션 전체를 `ROLLBACK`했습니다. INSERT에는 Hibernate가 확보한 ID를 직접 전달했습니다. 값은 HTTP 요청 왕복 시간이나 Hibernate ID 시퀀스 조회 시간을 포함하지 않습니다. 조회는 물리 인덱스 제거 상태에서 15초 제한으로 `EXPLAIN ANALYZE`를 실행했지만 완료되지 않아, 이전에 기록된 379.010ms를 이 인덱스 제거 실행계획의 조회 시간으로 제시하지 않습니다.
 
 측정한 예약 쓰기 SQL 형태는 다음과 같습니다.
 
@@ -167,7 +167,7 @@ WHERE id = ?;
 
 | 작업 | 실행 시간 |
 | --- | ---: |
-| 예약 SELECT (`NOT EXISTS`, 최대 10행) | 379.010 ms |
+| 예약 SELECT (`NOT EXISTS`, 최대 10행) | **15초 이상** — `EXPLAIN ANALYZE`의 15초 제한으로 중단, 완료 시간 미확인 |
 | 예약 INSERT (단건) | 1.834 ms |
 | 예약 UPDATE (PK로 단건 수정) | 0.220 ms |
 | 예약 DELETE (PK로 단건 삭제) | 0.109 ms |
