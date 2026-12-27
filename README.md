@@ -150,6 +150,35 @@ LIMIT 10;
 
 나중에 같은 100,000건을 복사한 임시 테이블에 외래 키만 선언해 확인했을 때도 MySQL은 `user_id`, `movie_id` 인덱스를 자동 생성했습니다. 그 임시 테이블에서는 조인 순서가 `r → u → r2`로 달라졌고 `EXPLAIN ANALYZE`가 약 559ms였습니다. 이 결과는 당시 v1의 약 30초 실행을 재현하지 못했으며, 데이터 배치와 통계, 선택한 조인 순서에 따라 성능이 달라질 수 있음을 보여줍니다.
 
+### `EXPLAIN ANALYZE` 재현 실험과 해석
+
+과거 약 30초가 걸렸던 DB의 `EXPLAIN ANALYZE` 출력은 보관돼 있지 않습니다. 현재 DB에는 v2의 명시적 인덱스가 남아 있으므로, 아래는 **과거 v1의 실측 계획이 아닙니다.** 현재 예약 100,000건에서 `JOIN_ORDER(u,r)` 힌트로 당시 `u → r` 조인 순서만 강제한 진단 실험입니다. `EXPLAIN`에서 `u=index`, `r=ref`, `r2=ALL`과 `Range checked for each record`를 확인한 뒤 실행했습니다.
+
+```sql
+EXPLAIN ANALYZE
+SELECT /*+ JOIN_ORDER(u,r) */ r.id, r.user_id, r.movie_id
+FROM reservation AS r
+JOIN `user` AS u ON u.id = r.user_id
+WHERE NOT EXISTS (
+    SELECT 1 FROM reservation AS r2
+    WHERE r2.id <> r.id
+      AND (r2.user_id = r.user_id OR r2.movie_id = r.movie_id)
+)
+LIMIT 10;
+```
+
+```text
+-> Limit: 10 row(s) (actual time=132..541 rows=10 loops=1)
+    -> Nested loop antijoin (actual time=132..541 rows=10 loops=1)
+        -> Nested loop inner join (actual time=0.239..0.419 rows=50 loops=1)
+            -> Covering index scan on u using PRIMARY (actual time=0.0661..0.0757 rows=50 loops=1)
+            -> Index lookup on r using idx_reservation_user_id (user_id=u.id) (actual time=0.006..0.00655 rows=1 loops=50)
+        -> Filter: ((r2.id <> r.id) and ((r2.user_id = u.id) or (r2.movie_id = r.movie_id))) (actual time=10.8..10.8 rows=0.8 loops=50)
+            -> Index range scan on r2 (re-planned for each iteration) (actual time=0.00939..7.62 rows=49633 loops=50)
+```
+
+이 재현 계획에서는 `r2` 범위 스캔이 바깥 행마다 50회 반복됐고, 회당 평균 49,633행을 읽었습니다. `NOT EXISTS`의 `OR` 조건과 `r2.id <> r.id` 필터를 확인하는 작업이 조회 비용의 대부분입니다. `LIMIT 10`은 조건을 통과한 10행을 찾은 뒤에야 종료합니다. 현재 DB에서는 같은 조인 순서도 약 **541ms**였으므로, 조인 순서 하나만으로 과거 약 30초를 설명할 수 없습니다. 당시 데이터 분포, 통계, 캐시 및 실제 노드별 시간은 확보되지 않아 원인을 확정하지 않습니다.
+
 ## 실행 시간 측정
 
 아래 INSERT, UPDATE, DELETE 값은 2026-12-27 로컬 Docker MySQL 8.4에서 기록한 단일 실행 참고값입니다. 각 쓰기는 한 예약 행에 실행한 뒤 트랜잭션 전체를 `ROLLBACK`했습니다. INSERT에는 Hibernate가 확보한 ID를 직접 전달했습니다. 값은 HTTP 요청 왕복 시간이나 Hibernate ID 시퀀스 조회 시간을 포함하지 않습니다. 조회 시간은 당시 v1 코드에서 관측한 약 30초이며, 559ms 임시 테이블 실험과 구분합니다.
