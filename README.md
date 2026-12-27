@@ -148,6 +148,28 @@ LIMIT 10;
 
 이 인덱스 제거 실행계획에는 `Range checked for each record`가 없습니다. `r2`는 전체 스캔 후 해시 조인 버퍼를 사용하는 계획입니다. 실제 `EXPLAIN ANALYZE`는 15초 제한에 도달해 완료되지 않았습니다. `LIMIT 10`이 있어도 anti-join 조건을 만족하는 결과를 찾기 위해 많은 행을 확인할 수 있습니다. 인덱스가 있는 별도 실행에서는 `Range checked for each record` 및 `r2`의 인덱스 범위 스캔이 확인됐으므로, 그 계획을 인덱스 없는 상태의 설명으로 혼용하면 안 됩니다.
 
+인덱스 제거 상태의 원본 `EXPLAIN` 출력:
+
+```text
+id  select_type  table  type    possible_keys  key      key_len  ref                rows    filtered  Extra
+1   SIMPLE       r      ALL     NULL           NULL     NULL     NULL               100163  100.00    Using where
+1   SIMPLE       u      eq_ref  PRIMARY        PRIMARY  8        mydb.r.user_id     1       100.00    Using index
+1   SIMPLE       r2     ALL     NULL           NULL     NULL     NULL               100163  100.00    Using where; Not exists; Using join buffer (hash join)
+```
+
+같은 상태에서 실행한 `EXPLAIN ANALYZE`는 아래처럼 15초에서 중단됐습니다. 출력은 중단 시점까지의 부분 결과이며, 쿼리의 완료 시간을 뜻하지 않습니다.
+
+```text
+-> Limit: 10 row(s) (actual time=15000..15000 rows=0 loops=1)
+    -> Hash antijoin (no condition), extra conditions: (r2.id <> r.id) and ((r2.user_id = r.user_id) or (r2.movie_id = r.movie_id)) (actual time=15000..15000 rows=0 loops=1)
+        -> Nested loop inner join (actual time=0.036..178 rows=33493 loops=1)
+            -> Filter: (r.user_id is not null) (actual time=0.0262..8.7 rows=33493 loops=1)
+                -> Table scan on r (actual time=0.0253..6.85 rows=33493 loops=1)
+            -> Single-row covering index lookup on u using PRIMARY (id=r.user_id) (actual time=0.0049..0.00492 rows=1 loops=33493)
+        -> Hash
+            -> Table scan on r2 (actual time=0.0106..1.6 rows=9551 loops=1)
+```
+
 ## 실행 시간 측정
 
 아래 INSERT, UPDATE, DELETE 값은 2026-12-27 로컬 Docker MySQL 8.4에서 기록한 단일 실행 참고값입니다. 각 쓰기는 한 예약 행에 실행한 뒤 트랜잭션 전체를 `ROLLBACK`했습니다. INSERT에는 Hibernate가 확보한 ID를 직접 전달했습니다. 값은 HTTP 요청 왕복 시간이나 Hibernate ID 시퀀스 조회 시간을 포함하지 않습니다. 조회는 물리 인덱스 제거 상태에서 15초 제한으로 `EXPLAIN ANALYZE`를 실행했지만 완료되지 않아, 이전에 기록된 379.010ms를 이 인덱스 제거 실행계획의 조회 시간으로 제시하지 않습니다.
