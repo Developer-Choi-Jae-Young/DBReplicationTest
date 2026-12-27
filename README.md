@@ -181,7 +181,25 @@ id  select_type  table  type    possible_keys                                   
             -> Index range scan on r2 (re-planned for each iteration) (cost=11000 rows=100163) (actual time=0.0103..8.73 rows=56630 loops=44)
 ```
 
-당시 기록된 v1 실행계획은 `u(index) → r(ref) → r2(ALL)` 순서였고 `r2`에도 `Range checked for each record`가 있었습니다. v2의 위 계획은 `r(ALL) → u(eq_ref) → r2(ALL)` 순서입니다. v1에도 외래 키 지원 인덱스가 있으므로 두 계획의 차이를 단순히 인덱스 유무로 설명할 수 없습니다. v1 당시 `EXPLAIN ANALYZE` 결과가 없어 30초의 정확한 원인은 확인되지 않았습니다.
+### `EXPLAIN ANALYZE` 상세 소견
+
+v2 실행에서 바깥 `r`은 `ALL`로 표시되지만 `LIMIT 10`에 도달할 때까지 실제로 읽은 행은 44개입니다. `u`는 그 44행에 대해 PK 조회를 했고, 이 단계의 종료 시각은 약 0.514ms입니다. 대부분의 시간은 `r2`에서 소요됐습니다. `r2` 범위 스캔은 44회 실행되며 회당 평균 56,630행을 읽어 약 249만 행 방문에 해당합니다. 각 반복에서 `OR`와 `id <>` 조건을 확인한 뒤 `NOT EXISTS`를 통과한 10행을 찾자 종료했습니다. 따라서 `Range checked for each record`는 실제 인덱스 범위 스캔을 동반했지만, 이 쿼리 자체가 가벼운 인덱스 조회라는 뜻은 아닙니다.
+
+과거 약 30초가 걸렸던 v1 DB의 `EXPLAIN ANALYZE` 원본은 확보되지 않았습니다. 현재 DB에서 `JOIN_ORDER(u,r)` 힌트로 당시 v1의 `u → r` 순서를 강제한 진단 실행은 다음과 같았습니다. 현재 DB는 v2 스키마이므로 과거 v1의 재측정 결과로 해석하지 않습니다.
+
+```text
+-> Limit: 10 row(s) (actual time=132..541 rows=10 loops=1)
+    -> Nested loop antijoin (actual time=132..541 rows=10 loops=1)
+        -> Nested loop inner join (actual time=0.239..0.419 rows=50 loops=1)
+            -> Covering index scan on u using PRIMARY (actual time=0.0661..0.0757 rows=50 loops=1)
+            -> Index lookup on r using idx_reservation_user_id (user_id=u.id) (actual time=0.006..0.00655 rows=1 loops=50)
+        -> Filter: ((r2.id <> r.id) and ((r2.user_id = u.id) or (r2.movie_id = r.movie_id))) (actual time=10.8..10.8 rows=0.8 loops=50)
+            -> Index range scan on r2 (re-planned for each iteration) (actual time=0.00939..7.62 rows=49633 loops=50)
+```
+
+이 진단 실행에서도 `r2` 범위 스캔이 50회 반복되고 회당 평균 49,633행을 읽었지만 약 541ms에 끝났습니다. 따라서 **조인 순서 차이만으로 v1의 약 30초와 v2의 약 400ms 차이를 설명할 수 없습니다.** 당시의 노드별 실행시간, 캐시, 데이터 배치와 통계가 남아 있지 않아서 실제 원인은 미확인입니다.
+
+당시 기록된 v1 `EXPLAIN`은 `u(index) → r(ref) → r2(ALL)`이었고 `r2`에도 `Range checked for each record`가 있었습니다. v2의 위 `EXPLAIN`은 `r(ALL) → u(eq_ref) → r2(ALL)`입니다. 두 버전 모두 인덱스 범위 접근을 검토하는 계획이므로 `r2`의 `type=ALL`만으로 어느 버전도 무인덱스라고 판단할 수 없습니다.
 
 외래 키만 선언한 임시 예약 테이블에 같은 100,000건을 복사한 별도 재현 실험에서는 MySQL이 두 외래 키 지원 인덱스를 자동 생성했고, `EXPLAIN ANALYZE`가 약 559ms였습니다. v2의 약 553ms와 한 번씩 비교한 값이라 유의미한 차이라고 볼 수 없습니다. 이전에 기록한 해시 조인과 15초 초과 결과는 외래 키와 보조 인덱스를 **모두 제거한 별도 조건**에서 나왔으며 v1 결과가 아닙니다.
 
