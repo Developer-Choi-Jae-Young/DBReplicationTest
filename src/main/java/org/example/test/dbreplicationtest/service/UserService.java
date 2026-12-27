@@ -15,10 +15,12 @@ import org.springframework.transaction.annotation.Transactional;
 public class UserService {
     private final UserRepository userRepository;
 
+    @Transactional(readOnly = true)
     public long count() {
         return userRepository.count();
     }
 
+    @Transactional(readOnly = true)
     public List<Long> findIds(int limit) {
         return userRepository.findIds(PageRequest.of(0, limit));
     }

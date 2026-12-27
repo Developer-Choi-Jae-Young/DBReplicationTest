@@ -1,0 +1,10 @@
+[mysqld]
+server_id=2
+relay_log=mysql-relay-bin
+log_bin=mysql-bin
+log_replica_updates=ON
+binlog_format=ROW
+gtid_mode=ON
+enforce_gtid_consistency=ON
+read_only=ON
+binlog_expire_logs_seconds=604800

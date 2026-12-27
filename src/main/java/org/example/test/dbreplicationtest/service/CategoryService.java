@@ -14,10 +14,12 @@ import org.springframework.transaction.annotation.Transactional;
 public class CategoryService {
     private final CategoryRepository categoryRepository;
 
+    @Transactional(readOnly = true)
     public long count() {
         return categoryRepository.count();
     }
 
+    @Transactional(readOnly = true)
     public List<Long> findIds(int limit) {
         return categoryRepository.findIds(PageRequest.of(0, limit));
     }

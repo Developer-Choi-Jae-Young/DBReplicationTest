@@ -16,10 +16,12 @@ public class MovieService {
     private final MovieRepository movieRepository;
     private final CategoryRepository categoryRepository;
 
+    @Transactional(readOnly = true)
     public long count() {
         return movieRepository.count();
     }
 
+    @Transactional(readOnly = true)
     public List<Long> findIds(int limit) {
         return movieRepository.findIds(PageRequest.of(0, limit));
     }

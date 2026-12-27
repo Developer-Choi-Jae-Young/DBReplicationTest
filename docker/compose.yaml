@@ -1,0 +1,54 @@
+name: dbreplicationtest
+
+services:
+  primary:
+    image: mysql:8.4.0
+    container_name: dbrep-mysql-primary
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: mydb
+    ports:
+      - "127.0.0.1:3307:3306"
+    volumes:
+      - primary-data:/var/lib/mysql
+      - type: bind
+        source: ./mysql/primary.cnf
+        target: /etc/mysql/conf.d/replication.cnf
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD-SHELL", "mysql -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" -e 'SELECT 1' >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 30s
+
+  replica:
+    image: mysql:8.4.0
+    container_name: dbrep-mysql-replica
+    depends_on:
+      primary:
+        condition: service_healthy
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+    ports:
+      - "127.0.0.1:3308:3306"
+    volumes:
+      - replica-data:/var/lib/mysql
+      - type: bind
+        source: ./mysql/replica.cnf
+        target: /etc/mysql/conf.d/replication.cnf
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD-SHELL", "mysql -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" -e 'SELECT 1' >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 30s
+
+volumes:
+  primary-data:
+  replica-data:

@@ -25,6 +25,7 @@ public class ReservationService {
     private final UserRepository userRepository;
     private final MovieRepository movieRepository;
 
+    @Transactional(readOnly = true)
     public long count() {
         return reservationRepository.count();
     }
