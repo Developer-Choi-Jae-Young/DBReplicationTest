@@ -159,6 +159,28 @@ LIMIT 10;
 
 일반 `EXPLAIN`의 `key=NULL` 및 `type=ALL`만 보면 인덱스가 쓰이지 않는 것처럼 보입니다. 하지만 `Range checked for each record`는 바깥 행마다 인덱스 범위를 다시 검토한다는 뜻입니다. `EXPLAIN ANALYZE`에서 실제로 `Index range scan on r2 (re-planned for each iteration)`가 관측됐습니다. 따라서 이 실행계획에서는 `r`은 전체 스캔하지만, `r2`는 인덱스 범위 스캔을 반복 실행합니다.
 
+인덱스가 있는 상태에서 얻은 원본 `EXPLAIN` 출력:
+
+```text
+id  select_type  table  type    possible_keys                                      key   key_len  ref                rows    filtered  Extra
+1   SIMPLE       r      ALL     idx_reservation_user_id                            NULL  NULL     NULL               100163  100.00    Using where
+1   SIMPLE       u      eq_ref  PRIMARY                                            PRIMARY 8      mydb.r.user_id     1       100.00    Using index
+1   SIMPLE       r2     ALL     idx_reservation_user_id,idx_reservation_movie_id  NULL  NULL     NULL               100163  100.00    Range checked for each record (index map: 0x6); Not exists
+```
+
+인덱스가 있는 상태의 `EXPLAIN ANALYZE` 원본 출력:
+
+```text
+-> Limit: 10 row(s) (cost=1e+9 rows=10) (actual time=83.1..553 rows=10 loops=1)
+    -> Nested loop antijoin (cost=1e+9 rows=10e+9) (actual time=83.1..553 rows=10 loops=1)
+        -> Nested loop inner join (cost=45146 rows=100163) (actual time=0.133..0.514 rows=44 loops=1)
+            -> Filter: (r.user_id is not null) (cost=10089 rows=100163) (actual time=0.0933..0.107 rows=44 loops=1)
+                -> Table scan on r (cost=10089 rows=100163) (actual time=0.0905..0.0988 rows=44 loops=1)
+            -> Single-row covering index lookup on u using PRIMARY (id=r.user_id) (cost=0.25 rows=1) (actual time=0.009..0.00903 rows=1 loops=44)
+        -> Filter: ((r2.id <> r.id) and ((r2.user_id = r.user_id) or (r2.movie_id = r.movie_id))) (cost=11000 rows=100163) (actual time=12.6..12.6 rows=0.773 loops=44)
+            -> Index range scan on r2 (re-planned for each iteration) (cost=11000 rows=100163) (actual time=0.0103..8.73 rows=56630 loops=44)
+```
+
 같은 SQL을 인덱스 제거 상태에서 실행한 계획은 `r`과 `r2` 모두 `ALL`이며, `r2`에 `Using join buffer (hash join)`이 표시됐습니다. `EXPLAIN ANALYZE`는 15초 제한에 도달해 완료되지 않았습니다. 인덱스를 복구한 뒤 실행한 `EXPLAIN ANALYZE`는 전체 약 553ms였고, `r2`에서 44회 반복된 인덱스 범위 스캔이 나타났습니다. 즉 현재 100,000건 데이터에서도 인덱스가 실제 사용되는 근거가 확인됩니다. 단, 이 로컬 실행시간을 대용량 32초/400ms 측정과 직접 동일시할 수는 없습니다.
 
 ## 실행 시간 측정
