@@ -138,41 +138,21 @@ WHERE NOT EXISTS (
 LIMIT 10;
 ```
 
-아래는 로컬 MySQL 8.4에서 예약 테이블의 `user_id`, `movie_id` 보조 인덱스를 실제로 제거한 뒤 확인한 `EXPLAIN` 결과입니다. 측정 당시 예약은 100,000건이었습니다. MySQL은 외래 키를 유지하는 데 필요한 자식 컬럼 인덱스를 요구하므로, 이 실험에서는 두 외래 키 제약도 함께 제거했습니다. 애플리케이션 코드에 `@Index`가 없는 것과 DB에 물리 인덱스가 없는 것은 같은 뜻이 아닙니다.
+`v1`의 `Reservation`에는 명시적인 `@Index`는 없지만 `user_id`, `movie_id` 외래 키 관계가 있습니다. MySQL InnoDB는 외래 키 지원 인덱스를 자동 생성할 수 있으므로, `v1`을 물리 인덱스가 없는 버전으로 취급하면 안 됩니다. 아래는 v1 조회를 약 30초로 관측했을 당시 기록한 `EXPLAIN`입니다. 당시 예약은 100,000건이었으며 `rows`는 옵티마이저의 예상값입니다.
 
 | 테이블 별칭 | 접근 방식 | 예상 행 | 인덱스 / 추가 정보 |
 | --- | --- | ---: | --- |
-| `r` | `ALL` | 100,163 | `possible_keys`, `key` 없음, `Using where` |
-| `u` | `eq_ref` | 1 | `PRIMARY`, `Using index` |
-| `r2` | `ALL` | 100,163 | `possible_keys`, `key` 없음, `Using where; Not exists; Using join buffer (hash join)` |
+| `u` | `index` | 99,118 | `PRIMARY`, `Using index` |
+| `r` | `ref` | 1 | `user_id` 외래 키 지원 인덱스 |
+| `r2` | `ALL` | 208,541 | `Range checked for each record; Not exists` |
 
-이 인덱스 제거 실행계획에는 `Range checked for each record`가 없습니다. `r2`는 전체 스캔 후 해시 조인 버퍼를 사용하는 계획입니다. 실제 `EXPLAIN ANALYZE`는 15초 제한에 도달해 완료되지 않았습니다. `LIMIT 10`이 있어도 anti-join 조건을 만족하는 결과를 찾기 위해 많은 행을 확인할 수 있습니다. 인덱스가 있는 별도 실행에서는 `Range checked for each record` 및 `r2`의 인덱스 범위 스캔이 확인됐으므로, 그 계획을 인덱스 없는 상태의 설명으로 혼용하면 안 됩니다.
+이 계획은 `u → r → r2` 순서로 접근합니다. `r2`의 `type=ALL`, `key=NULL`만으로 인덱스가 전혀 없었다고 해석할 수 없습니다. `Range checked for each record`는 바깥 행마다 인덱스 범위 접근 가능성을 재검토한다는 뜻입니다. 다만 당시 `EXPLAIN ANALYZE` 결과는 남아 있지 않아 실제 범위 스캔 횟수나 30초의 정확한 원인을 이 계획만으로 확정할 수 없습니다.
 
-인덱스 제거 상태의 원본 `EXPLAIN` 출력:
-
-```text
-id  select_type  table  type    possible_keys  key      key_len  ref                rows    filtered  Extra
-1   SIMPLE       r      ALL     NULL           NULL     NULL     NULL               100163  100.00    Using where
-1   SIMPLE       u      eq_ref  PRIMARY        PRIMARY  8        mydb.r.user_id     1       100.00    Using index
-1   SIMPLE       r2     ALL     NULL           NULL     NULL     NULL               100163  100.00    Using where; Not exists; Using join buffer (hash join)
-```
-
-같은 상태에서 실행한 `EXPLAIN ANALYZE`는 아래처럼 15초에서 중단됐습니다. 출력은 중단 시점까지의 부분 결과이며, 쿼리의 완료 시간을 뜻하지 않습니다.
-
-```text
--> Limit: 10 row(s) (actual time=15000..15000 rows=0 loops=1)
-    -> Hash antijoin (no condition), extra conditions: (r2.id <> r.id) and ((r2.user_id = r.user_id) or (r2.movie_id = r.movie_id)) (actual time=15000..15000 rows=0 loops=1)
-        -> Nested loop inner join (actual time=0.036..178 rows=33493 loops=1)
-            -> Filter: (r.user_id is not null) (actual time=0.0262..8.7 rows=33493 loops=1)
-                -> Table scan on r (actual time=0.0253..6.85 rows=33493 loops=1)
-            -> Single-row covering index lookup on u using PRIMARY (id=r.user_id) (actual time=0.0049..0.00492 rows=1 loops=33493)
-        -> Hash
-            -> Table scan on r2 (actual time=0.0106..1.6 rows=9551 loops=1)
-```
+나중에 같은 100,000건을 복사한 임시 테이블에 외래 키만 선언해 확인했을 때도 MySQL은 `user_id`, `movie_id` 인덱스를 자동 생성했습니다. 그 임시 테이블에서는 조인 순서가 `r → u → r2`로 달라졌고 `EXPLAIN ANALYZE`가 약 559ms였습니다. 이 결과는 당시 v1의 약 30초 실행을 재현하지 못했으며, 데이터 배치와 통계, 선택한 조인 순서에 따라 성능이 달라질 수 있음을 보여줍니다.
 
 ## 실행 시간 측정
 
-아래 INSERT, UPDATE, DELETE 값은 2026-12-27 로컬 Docker MySQL 8.4에서 기록한 단일 실행 참고값입니다. 각 쓰기는 한 예약 행에 실행한 뒤 트랜잭션 전체를 `ROLLBACK`했습니다. INSERT에는 Hibernate가 확보한 ID를 직접 전달했습니다. 값은 HTTP 요청 왕복 시간이나 Hibernate ID 시퀀스 조회 시간을 포함하지 않습니다. 조회는 물리 인덱스 제거 상태에서 15초 제한으로 `EXPLAIN ANALYZE`를 실행했지만 완료되지 않아, 이전에 기록된 379.010ms를 이 인덱스 제거 실행계획의 조회 시간으로 제시하지 않습니다.
+아래 INSERT, UPDATE, DELETE 값은 2026-12-27 로컬 Docker MySQL 8.4에서 기록한 단일 실행 참고값입니다. 각 쓰기는 한 예약 행에 실행한 뒤 트랜잭션 전체를 `ROLLBACK`했습니다. INSERT에는 Hibernate가 확보한 ID를 직접 전달했습니다. 값은 HTTP 요청 왕복 시간이나 Hibernate ID 시퀀스 조회 시간을 포함하지 않습니다. 조회 시간은 당시 v1 코드에서 관측한 약 30초이며, 559ms 임시 테이블 실험과 구분합니다.
 
 측정한 예약 쓰기 SQL 형태는 다음과 같습니다.
 
@@ -189,7 +169,7 @@ WHERE id = ?;
 
 | 작업 | 실행 시간 |
 | --- | ---: |
-| 예약 SELECT (`NOT EXISTS`, 최대 10행) | **15초 이상** — `EXPLAIN ANALYZE`의 15초 제한으로 중단, 완료 시간 미확인 |
+| 예약 SELECT (`NOT EXISTS`, 최대 10행) | 약 **30초** — 당시 v1 코드의 관측값 |
 | 예약 INSERT (단건) | 1.834 ms |
 | 예약 UPDATE (PK로 단건 수정) | 0.220 ms |
 | 예약 DELETE (PK로 단건 삭제) | 0.109 ms |
