@@ -1,35 +1,31 @@
 package org.example.test.dbreplicationtest.entity;
 
 import jakarta.persistence.*;
+import lombok.Getter;
 
 @Entity
 public class Reservation {
+    @Getter
     @Id
     @GeneratedValue(strategy = GenerationType.AUTO)
     private Long id;
 
-    @ManyToOne
-    @JoinColumn(name = "user_id")
-    private User user;
+    @Column(name = "user_id")
+    private Long userId;
 
-    @ManyToOne
-    @JoinColumn(name = "movie_id")
-    private Movie movie;
+    @Column(name = "movie_id")
+    private Long movieId;
 
     protected Reservation() {
     }
 
     public Reservation(User user, Movie movie) {
-        this.user = user;
-        this.movie = movie;
+        this.userId = user.getId();
+        this.movieId = movie.getId();
     }
 
     public void update(User user, Movie movie) {
-        this.user = user;
-        this.movie = movie;
-    }
-
-    public Long getId() {
-        return id;
+        this.userId = user.getId();
+        this.movieId = movie.getId();
     }
 }

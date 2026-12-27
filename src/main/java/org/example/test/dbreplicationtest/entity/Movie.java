@@ -1,8 +1,10 @@
 package org.example.test.dbreplicationtest.entity;
 
 import jakarta.persistence.*;
+import lombok.Getter;
 
 @Entity
+@Getter
 public class Movie {
     @Id
     @GeneratedValue(strategy = GenerationType.AUTO)
